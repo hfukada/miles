@@ -10,6 +10,10 @@ STREAM_DERIVE_VERSION marks a change to that derivation, so results keyed to
 it (terrain.model_version_tag()) are re-derived from the raw file, not
 refetched.
 
+With MILES_SOURCE=garmin the streams are converted from the activity's
+original FIT file, itself kept as ground truth under STREAMS_DIR/fit/
+(fit_path), so a fix to the conversion needs no download.
+
 A *.parquet file cached by an earlier version is ignored: it lost per-stream
 metadata and a shorter stream's true length, so it can't stand in for a fetch.
 """
@@ -56,13 +60,24 @@ def _raw_path(activity_id: int) -> Path:
     return STREAMS_DIR / "raw" / f"{activity_id}.json.gz"
 
 
+def fit_path(activity_id: int) -> Path:
+    """Where an activity's original FIT file (Garmin) is kept, gzipped."""
+    return STREAMS_DIR / "fit" / f"{activity_id}.fit.gz"
+
+
+def store_fit(activity_id: int, data: bytes) -> None:
+    _atomic_write_bytes(fit_path(activity_id), gzip.compress(data))
+
+
 def has_cached_streams(activity_id: int) -> bool:
     return _raw_path(activity_id).exists()
 
 
 def discard_raw_streams(activity_id: int) -> None:
-    """Forget the cached streams, so the next backfill fetches them again."""
+    """Forget the cached streams (and FIT file), so the next backfill fetches
+    them again."""
     _raw_path(activity_id).unlink(missing_ok=True)
+    fit_path(activity_id).unlink(missing_ok=True)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -78,11 +93,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _raw_to_dict(raw: Mapping[str, object]) -> dict[str, dict[str, object]]:
-    return {
-        key: cast(dict[str, object], stream.model_dump(mode="json"))
-        for key, stream in raw.items()
-        if isinstance(stream, Stream) and stream.data is not None
-    }
+    """Stream JSON from stravalib Streams, or from dicts already in that shape
+    (the Garmin source's FIT conversion)."""
+    out: dict[str, dict[str, object]] = {}
+    for key, stream in raw.items():
+        if isinstance(stream, Stream) and stream.data is not None:
+            out[key] = cast(dict[str, object], stream.model_dump(mode="json"))
+        elif isinstance(stream, Mapping) and cast(Mapping[str, object], stream).get("data") is not None:
+            out[key] = dict(cast(Mapping[str, object], stream))
+    return out
 
 
 def load_raw_streams(activity_id: int) -> dict[str, dict[str, object]]:
@@ -159,10 +178,44 @@ def cache_streams(activity_id: int, raw: Mapping[str, object]) -> pd.DataFrame:
 
 
 def fetch_and_cache_streams(activity_id: int) -> pd.DataFrame:
+    """The activity's streams, fetched for a page from the configured source
+    when not on disk. An activity the source cannot serve (one recorded
+    through the other source) gets an empty frame."""
     if has_cached_streams(activity_id):
         return get_stream_dataframe(activity_id)
-    raw = strava_budget.Gate().call("streams", lambda: strava_client.get_activity_streams(activity_id), interactive=True)
+    from . import db, source
+
+    if source.is_garmin():
+        with db.connection() as conn:
+            raw = source.fetch_streams(conn, activity_id, source.gate(), interactive=True)
+        if raw is None:
+            return pd.DataFrame(columns=_STREAM_COLUMNS)
+    else:
+        raw = strava_budget.Gate().call("streams", lambda: strava_client.get_activity_streams(activity_id), interactive=True)
     return cache_streams(activity_id, raw)
+
+
+def encoded_polyline(df: pd.DataFrame, max_points: int = 1000) -> str | None:
+    """The stream's track in Google's encoded-polyline format (what Strava's
+    map.summary_polyline holds), thinned to at most max_points; None without
+    positions."""
+    track = cast(pd.DataFrame, df[["lat", "lng"]].dropna())
+    if len(track) < 2:
+        return None
+    step = max(1, -(-len(track) // max_points))
+    points = [(float(a), float(b)) for a, b in track.iloc[::step].itertuples(index=False)]
+    out: list[str] = []
+    prev_lat = prev_lng = 0
+    for lat, lng in points:
+        ilat, ilng = round(lat * 1e5), round(lng * 1e5)
+        for delta in (ilat - prev_lat, ilng - prev_lng):
+            value = ~(delta << 1) if delta < 0 else delta << 1
+            while value >= 0x20:
+                out.append(chr((0x20 | (value & 0x1F)) + 63))
+                value >>= 5
+            out.append(chr(value + 63))
+        prev_lat, prev_lng = ilat, ilng
+    return "".join(out)
 
 
 # Minetti et al. (2002) energy cost of running on gradients, as a polynomial

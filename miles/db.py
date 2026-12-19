@@ -255,7 +255,9 @@ def connection(opener: Callable[[], sqlite3.Connection] | None = None) -> Iterat
         conn.close()
 
 
-SCHEMA_VERSION = 14
+# 15: re-runs the v14 upgrades for databases stamped 14 before plan_log.seq/detail existed.
+# 16: activities.garmin_activity_id (source.py), name_edited_at, description_edited_at.
+SCHEMA_VERSION = 16
 
 # Sport types a strength session is recorded as on Strava.
 STRENGTH_SPORT_TYPES: tuple[str, ...] = ("WeightTraining", "Workout")
@@ -363,6 +365,18 @@ def init_db(conn: sqlite3.Connection) -> None:
         "laps_synced_at TEXT",
         "description TEXT",
         "hr_excluded_at TEXT",
+        # The Garmin Connect activity this row is, when known: equal to
+        # activity_id for rows created from Garmin, set by start-time match
+        # on rows created from Strava (source.py).
+        "garmin_activity_id INTEGER",
+        # Set when the athlete edits the title or description in miles; sync
+        # never writes an edited one again (edit_activity_text).
+        "name_edited_at TEXT",
+        "description_edited_at TEXT",
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS activities_garmin_id ON activities(garmin_activity_id) "
+        "WHERE garmin_activity_id IS NOT NULL"
     )
     add_missing_columns(conn, "laps", "raw_json TEXT", "lap_type TEXT", "intensity TEXT", "elapsed_time_s INTEGER")
     add_missing_columns(conn, "weather", "raw_json TEXT")
@@ -865,7 +879,8 @@ def upsert_activities(conn: sqlite3.Connection, rows: list[ActivityRow]) -> tupl
     dirty_dates: list[str] = []
     for row in rows:
         stored = conn.execute("SELECT * FROM activities WHERE activity_id = ?", [row["activity_id"]]).fetchone()
-        if stored is not None and not any(stored[c] != row[c] for c in row if c not in _VOLATILE_COLUMNS):  # type: ignore[literal-required]
+        ignored = _VOLATILE_COLUMNS | ({"name"} if stored is not None and stored["name_edited_at"] else set())
+        if stored is not None and not any(stored[c] != row[c] for c in row if c not in ignored):  # type: ignore[literal-required]
             continue
         rewritten += 1
         if row["start_date"]:
@@ -901,7 +916,8 @@ def upsert_activities(conn: sqlite3.Connection, rows: list[ActivityRow]) -> tupl
             :start_lat, :start_lng, :raw_json
         )
         ON CONFLICT(activity_id) DO UPDATE SET
-            name = excluded.name, sport_type = excluded.sport_type,
+            name = CASE WHEN activities.name_edited_at IS NOT NULL THEN activities.name ELSE excluded.name END,
+            sport_type = excluded.sport_type,
             start_date = excluded.start_date,
             workout_type = excluded.workout_type, run_type = excluded.run_type,
             distance_m = excluded.distance_m, moving_time_s = excluded.moving_time_s,
@@ -925,7 +941,9 @@ def upsert_activities(conn: sqlite3.Connection, rows: list[ActivityRow]) -> tupl
             conn.execute(f"DELETE FROM {table} WHERE activity_id IN ({placeholders})", changed)
         conn.execute(f"DELETE FROM laps WHERE activity_id IN ({placeholders})", changed)
         conn.execute(
-            f"UPDATE activities SET laps_synced_at = NULL, description = NULL WHERE activity_id IN ({placeholders})",
+            "UPDATE activities SET laps_synced_at = NULL, "
+            "description = CASE WHEN description_edited_at IS NOT NULL THEN description END "
+            f"WHERE activity_id IN ({placeholders})",
             changed,
         )
     if dirty_dates:
@@ -1029,11 +1047,28 @@ def store_activity_laps(conn: sqlite3.Connection, activity_id: int, laps: list[L
 
 
 def set_activity_description(conn: sqlite3.Connection, activity_id: int, description: str | None) -> None:
+    """Store the description a source sent, unless the athlete edited it."""
     conn.execute(
-        "UPDATE activities SET description = ? WHERE activity_id = ?",
+        "UPDATE activities SET description = ? WHERE activity_id = ? AND description_edited_at IS NULL",
         [description, activity_id],
     )
     conn.commit()
+
+
+def edit_activity_text(
+    conn: sqlite3.Connection, activity_id: int, *, name: str | None = None, description: str | None = None
+) -> None:
+    """The athlete's own title and/or description (None leaves one as it is).
+    Athlete-authored like hr_excluded_at: once edited, sync never writes it
+    again. The caller marks derive dirty and commits."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if name is not None:
+        conn.execute("UPDATE activities SET name = ?, name_edited_at = ? WHERE activity_id = ?", [name, now, activity_id])
+    if description is not None:
+        conn.execute(
+            "UPDATE activities SET description = ?, description_edited_at = ? WHERE activity_id = ?",
+            [description, now, activity_id],
+        )
 
 
 def set_hr_excluded(conn: sqlite3.Connection, activity_id: int, excluded: bool) -> None:
@@ -1043,6 +1078,33 @@ def set_hr_excluded(conn: sqlite3.Connection, activity_id: int, excluded: bool) 
         "UPDATE activities SET hr_excluded_at = CASE WHEN ? THEN COALESCE(hr_excluded_at, ?) END WHERE activity_id = ?",
         [excluded, datetime.now(timezone.utc).isoformat(timespec="seconds"), activity_id],
     )
+
+
+# An activity's true UTC start, `YYYY-MM-DDTHH:MM:SSZ`, from whichever
+# source's payload raw_json holds: Strava's start_date or Garmin's
+# startTimeGMT. activities.start_date is athlete-local wall time.
+UTC_START_SQL = (
+    "COALESCE(json_extract(raw_json, '$.start_date'), "
+    "replace(json_extract(raw_json, '$.startTimeGMT'), ' ', 'T') || 'Z')"
+)
+# Two recordings this close in start time are the same activity seen through
+# both sources (Garmin forwards each upload to Strava unchanged).
+SAME_ACTIVITY_START_S = 120
+
+
+def find_same_activity(conn: sqlite3.Connection, utc_start: str, *, from_garmin: bool) -> int | None:
+    """The activity_id of the stored row nearest `utc_start` within
+    SAME_ACTIVITY_START_S, among rows created from Garmin (from_garmin) or
+    rows created from Strava that are not yet linked to a Garmin activity."""
+    origin = "garmin_activity_id = activity_id" if from_garmin else "garmin_activity_id IS NULL"
+    row = conn.execute(f"""
+        SELECT activity_id, ABS(julianday({UTC_START_SQL}) - julianday(?)) * 86400 AS gap_s
+        FROM activities
+        WHERE {origin} AND raw_json IS NOT NULL
+          AND ABS(julianday({UTC_START_SQL}) - julianday(?)) * 86400 <= ?
+        ORDER BY gap_s LIMIT 1
+    """, [utc_start, utc_start, SAME_ACTIVITY_START_S]).fetchone()
+    return int(row[0]) if row is not None else None
 
 
 def last_synced_date(conn: sqlite3.Connection) -> str | None:

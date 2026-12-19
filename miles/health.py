@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from typing_extensions import NotRequired, TypedDict
 
-from . import events, outbound, sync, terrain
+from . import events, outbound, source, sync, terrain
 from .db import get_meta
 
 SYNC_MAX_AGE_ENV = "MILES_HEALTH_SYNC_MAX_HOURS"
@@ -66,15 +66,17 @@ def _throttle_reasons(conn: sqlite3.Connection, now: datetime, details: dict[str
 
 
 def _credential_reasons(conn: sqlite3.Connection, now: datetime, details: dict[str, object]) -> list[str]:
-    rows = events.recent(conn, status=401, since=now - THROTTLE_WINDOW, service="strava")
+    service = source.name()
+    rows = events.recent(conn, status=401, since=now - THROTTLE_WINDOW, service=service)
     if not rows:
         return []
     last_success = get_meta(conn, sync.META_LAST_SUCCESS)
     # A sync that completed after the refusal means the credentials work again.
     if last_success is not None and last_success > rows[0]["at"]:
         return []
-    details["strava_401_at"] = rows[0]["at"]
-    return ["Strava rejected the credentials (401); re-authorize"]
+    details[f"{service}_401_at"] = rows[0]["at"]
+    fix = "check GARMIN_CONNECT_API_KEY" if service == "garmin" else "re-authorize"
+    return [f"{source.label()} rejected the credentials (401); {fix}"]
 
 
 def _history_work_remains(conn: sqlite3.Connection) -> bool:

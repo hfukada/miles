@@ -15,8 +15,8 @@ from datetime import date, datetime, timezone
 
 from stravalib.exc import Fault
 
-from . import strava_budget, strava_client, streams, terrain
-from .errors import StravaAllowanceLowError, describe_error
+from . import source, streams, terrain
+from .errors import AllowanceLowError, GarminHttpError, describe_error
 
 _logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ _logger = logging.getLogger(__name__)
 BATCH_SIZE = 10
 BATCH_PAUSE_S = 2.0
 
-# Strava statuses that describe one activity (deleted, private, unprocessable)
+# Source statuses (Strava's, and Garmin's alike) that describe one activity (deleted, private, unprocessable)
 # rather than the service or the credentials. Only these are held against the
 # activity being fetched.
 ACTIVITY_ERROR_CODES = (403, 404, 422)
@@ -91,7 +91,7 @@ def run_backfill(
     report: PhaseReporter,
     *,
     limit: int | None = None,
-    gate: strava_budget.Gate | None = None,
+    gate: source.RequestGate | None = None,
     only_ids: Collection[int] | None = None,
 ) -> int:
     """Segment activities whose streams are already cached, then fetch,
@@ -104,7 +104,7 @@ def run_backfill(
     number fetched.
     """
     if gate is None:
-        gate = strava_budget.Gate()
+        gate = source.gate()
     terrain.ensure_terrain_derived(conn)
     total_remaining = refresh_backfill_queue(conn)
     cached_unsegmented = terrain.activities_to_segment(conn) if only_ids is None else []
@@ -150,11 +150,13 @@ def run_backfill(
             raw = None
             while raw is None:
                 try:
-                    raw = gate.call("streams", lambda: strava_client.get_activity_streams(activity_id))
-                except Fault as e:
-                    code = strava_client.fault_status(e)
+                    raw = source.fetch_streams(conn, activity_id, gate)
+                except (Fault, GarminHttpError) as e:
+                    code = source.http_status(e)
                     if code == 401:
-                        raise BackfillAbortedError("Strava rejected the credentials (401); re-authorize and run again") from e
+                        raise BackfillAbortedError(
+                            f"{source.label()} rejected the credentials (401); fix them and run again"
+                        ) from e
                     if code in ACTIVITY_ERROR_CODES:
                         _logger.warning("stream fetch failed for activity %s: %s", activity_id, e)
                         terrain.record_failure(conn, activity_id, code, describe_error(e, None))
@@ -162,10 +164,15 @@ def run_backfill(
                     service_failures += 1
                     if service_failures >= MAX_CONSECUTIVE_SERVICE_FAILURES:
                         raise BackfillAbortedError(
-                            f"Strava failed {service_failures} requests in a row (last status {code})"
+                            f"{source.label()} failed {service_failures} requests in a row (last status {code})"
                         ) from e
                     _logger.warning("stream fetch hit a service error (status %s): %s", code, e)
                     time.sleep(BATCH_PAUSE_S)
+                    continue
+                if raw is None:
+                    # Recorded through the other source: this one has no copy.
+                    terrain.record_failure(conn, activity_id, 404, f"{source.label()} has no copy of this activity")
+                    break
             if raw is None:
                 continue
             service_failures = 0
@@ -175,7 +182,7 @@ def run_backfill(
             conn.commit()
             fetched += 1
             report("streams", fetched, batch_total)
-    except StravaAllowanceLowError as e:
+    except AllowanceLowError as e:
         _logger.info("stream fetch stopped: %s", e)
 
     if segmented_dates:
