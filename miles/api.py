@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 from starlette.types import Scope
 
-from . import areas, db, heat, outbound, plan, route_search, routes, strava_budget, strava_client, streams, sync, terrain
+from . import areas, db, heat, outbound, plan, route_search, routes, source, strava_budget, strava_client, streams, sync, terrain
 from .build_paces import PaceClaim, pace_claims
 from .fitness import FT_PER_M
 from .classifier import LAP_MIN_DISTANCE_M, LAP_MIN_MOVING_TIME_S, WORKOUT_LABEL_PATTERNS, classify_workout
@@ -48,7 +48,7 @@ from .searches_api import router as searches_api_router
 from .terrain_api import router as terrain_api_router
 from .builds import Build, detect_builds
 from .derive import connect_derived as _conn, derive_all
-from .errors import StravaAllowanceLowError, StravaNotConfiguredError
+from .errors import AllowanceLowError, SourceNotConfiguredError
 from .format import fmt_pace, fmt_time
 from .periods import Gap, Period, WeekAgg, is_active, monday_of, zero_fill, detect_periods
 from .mcp_server import mcp as _mcp_server
@@ -96,13 +96,13 @@ for _not_found_error in (areas.AreaNotFoundError, route_search.CandidateNotFound
 async def _terrain_rebuilding(request: Request, exc: terrain.TerrainRebuildingError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "60"})
 
-@app.exception_handler(StravaAllowanceLowError)
-async def _strava_allowance_low(request: Request, exc: StravaAllowanceLowError) -> JSONResponse:
+@app.exception_handler(AllowanceLowError)
+async def _allowance_low(request: Request, exc: AllowanceLowError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "900"})
 
 
-@app.exception_handler(StravaNotConfiguredError)
-async def _strava_not_configured(request: Request, exc: StravaNotConfiguredError) -> JSONResponse:
+@app.exception_handler(SourceNotConfiguredError)
+async def _source_not_configured(request: Request, exc: SourceNotConfiguredError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
@@ -190,8 +190,14 @@ class MarathonRow(TypedDict):
 
 def _fetch_interactive_laps(conn: sqlite3.Connection, activity_id: int) -> None:
     """Fetch and store one activity's laps for a page that needs them. At the
-    Strava allowance's reserve nothing is spent and the laps stay unfetched."""
-    with suppress(StravaAllowanceLowError):
+    source allowance's reserve nothing is spent and the laps stay unfetched;
+    an activity the configured source cannot serve keeps none."""
+    with suppress(AllowanceLowError):
+        if source.is_garmin():
+            laps = source.fetch_detail(conn, activity_id, source.gate(), interactive=True)
+            if laps is not None:
+                db.store_activity_laps(conn, activity_id, laps)
+            return
         laps = strava_budget.Gate().call("laps", lambda: strava_client.get_activity_laps(activity_id), interactive=True)
         db.store_activity_laps(conn, activity_id, laps)
 
@@ -805,13 +811,12 @@ def get_activity_detail(id: int) -> ActivityDetail:
     description = row["description"]
     if description is None:
         try:
-            description = strava_budget.Gate().call(
-                "detail", lambda: strava_client.get_activity_detail(id)[0], interactive=True
-            )
+            description = source.fetch_description(conn, id, source.gate())
         except Exception:
             description = None
         else:
-            db.set_activity_description(conn, id, description)
+            if description is not None:
+                db.set_activity_description(conn, id, description)
 
     min_hr: int | None = None
     median_hr: int | None = None
@@ -827,6 +832,9 @@ def get_activity_detail(id: int) -> ActivityDetail:
             diffs = altitude.diff().dropna()
             loss_m = -float(cast(float, diffs[diffs < 0].sum()))
             elevation_loss_ft = round(loss_m * FT_PER_M, 1)
+        if polyline is None:
+            # Garmin summaries carry no map; draw it from the stored track.
+            polyline = streams.encoded_polyline(df)
 
     return ActivityDetail(
         id=cast(int, row["id"]),
@@ -860,6 +868,57 @@ def get_activity_detail(id: int) -> ActivityDetail:
 _RUN_TYPE_TO_WORKOUT_TYPE: dict[str, int] = {v: k for k, v in db.WORKOUT_TYPE_MAP.items()}
 _RUN_TYPE_TO_WORKOUT_TYPE["easy"] = 100
 _KNOWN_WORKOUT_LABELS: set[str] = {label for _, label in WORKOUT_LABEL_PATTERNS}
+
+
+MAX_NAME_LENGTH = 200
+MAX_DESCRIPTION_LENGTH = 10_000
+
+
+class ActivityTextRequest(TypedDict):
+    name: NotRequired[str]
+    description: NotRequired[str]
+
+
+class ActivityTextResponse(TypedDict):
+    name: str | None
+    description: str | None
+
+
+@app.post("/api/activity-edit")
+def edit_activity_text(id: int, body: ActivityTextRequest) -> ActivityTextResponse:
+    """The athlete's own title and/or description from activity.html; sync
+    never overwrites either once edited. A new title re-labels a workout
+    whose label came from the old one, and re-derives (inference reads names)."""
+    conn = _conn()
+    row = conn.execute(
+        f"SELECT name, workout_label, DATE(start_date) AS date, {db.EFFECTIVE_RUN_TYPE_SQL} AS run_type "
+        "FROM activities WHERE activity_id = ?",
+        [id],
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"No activity {id}.")
+    name = body["name"].strip() if "name" in body else None
+    if name is not None and not name:
+        raise HTTPException(status_code=400, detail="A title can't be empty.")
+    if name is not None and len(name) > MAX_NAME_LENGTH:
+        raise HTTPException(status_code=400, detail=f"A title can be at most {MAX_NAME_LENGTH} characters.")
+    description = body["description"].strip() if "description" in body else None
+    if description is not None and len(description) > MAX_DESCRIPTION_LENGTH:
+        raise HTTPException(status_code=400, detail=f"A description can be at most {MAX_DESCRIPTION_LENGTH} characters.")
+
+    db.edit_activity_text(conn, id, name=name, description=description)
+    if name is not None and name != row["name"]:
+        old_label = classify_workout(row["name"]) if row["name"] else None
+        if row["run_type"] in ("workout", "race") and row["workout_label"] in (None, old_label):
+            conn.execute("UPDATE activities SET workout_label = ? WHERE activity_id = ?", [classify_workout(name), id])
+        if row["date"] is not None:
+            db.mark_derive_dirty(conn, row["date"])
+        conn.commit()
+        derive_all(conn)
+    conn.commit()
+
+    final = conn.execute("SELECT name, description FROM activities WHERE activity_id = ?", [id]).fetchone()
+    return ActivityTextResponse(name=final["name"], description=final["description"])
 
 
 class ReclassifyRequest(TypedDict):

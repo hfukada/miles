@@ -486,6 +486,15 @@ wheels = [
 ]
 
 [[package]]
+name = "garmin-fit-sdk"
+version = "21.223.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/22/39/53878185d3fc712e1fae58dda5ff16fc5500e09dd7d0f282f06db974d5d7/garmin_fit_sdk-21.223.0.tar.gz", hash = "sha256:0470c2a3b48e8863a5fdfae0799b61b5ee56c2aacfaf998390b952cadd766f40", size = 219343, upload-time = "2026-12-01T20:18:46.537Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/46/32/e2efd62fe29df476c69116f567cf4dba76f94348d3c09e7af5fd0ac5accc/garmin_fit_sdk-21.223.0-py3-none-any.whl", hash = "sha256:b954fe9fd535aeed13097e0a6e1a719caadd8d897fd4b175e4f84b45869f9c71", size = 241260, upload-time = "2026-12-01T20:18:45.168Z" },
+]
+
+[[package]]
 name = "greenlet"
 version = "3.5.3"
 source = { registry = "https://pypi.org/simple" }
@@ -715,6 +724,7 @@ dependencies = [
     { name = "click" },
     { name = "defusedxml" },
     { name = "fastapi" },
+    { name = "garmin-fit-sdk" },
     { name = "mcp", extra = ["cli"] },
     { name = "osmium" },
     { name = "pandas" },
@@ -742,6 +752,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "garmin-fit-sdk", specifier = ">=21.223.0" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.0" },
     { name = "osmium", specifier = ">=4.3.1" },
     { name = "pandas", specifier = ">=2.2" },

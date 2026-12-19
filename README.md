@@ -16,6 +16,21 @@ STRAVA_CLIENT_ID=123456
 STRAVA_CLIENT_SECRET=abc...
 ```
 
+#### Or sync from Garmin Connect
+
+To sync from Garmin Connect's official Personal API instead, create a personal API key at
+[connect.garmin.com/app/settings/personalApiToken](https://connect.garmin.com/app/settings/personalApiToken),
+add it to `.env`, and skip step 2:
+
+```
+MILES_SOURCE=garmin
+GARMIN_CONNECT_API_KEY=...
+```
+
+Activities already synced from Strava are kept and linked, not duplicated. See
+[`docs/garmin.md`](docs/garmin.md) for what is fetched, how Garmin data maps onto miles, and
+troubleshooting.
+
 ### 2. Authorize
 
 ```bash
@@ -276,8 +291,8 @@ variable that points it at your own instance. Two settings are worth making:
 ## Operations
 
 `GET /api/health` answers `200 {"status": "ok"}` when nothing needs attention and `503` with a
-list of reasons otherwise (a failed or stale sync, a 429 from any service in the last day, Strava
-rejecting the credentials, a failed history pass, terrain rebuild, or area import); `?verbose=1`
+list of reasons otherwise (a failed or stale sync, a 429 from any service in the last day, the activity source (Strava or
+Garmin) rejecting the credentials, a failed history pass, terrain rebuild, or area import); `?verbose=1`
 adds the underlying values and `MILES_HEALTH_SYNC_MAX_HOURS` (default 36) sets how old the last
 sync may be. It reads only the database, so any process gives the same answer.
 

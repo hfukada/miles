@@ -286,6 +286,33 @@ date, or the cut time of tiles uploaded from a local file) and `refresh_suggeste
   while any remain. Token refreshes are separate and are not counted against
   the read allowance; they are recorded in the ledger as kind `token`.
 
+### Garmin Connect Personal API
+
+- **Setup and data mapping:** [`garmin.md`](garmin.md).
+- **Used for:** the activity list (whose summaries carry any description) and
+  each activity's original FIT file (its laps and per-second records), when `MILES_SOURCE=garmin`.
+- **Called:** where Strava would be (`miles-sync`, the Sync button, an activity
+  page fetching what it lacks), through `miles/garmin_client.py`.
+- **Policy:** Garmin's Personal API
+  (<https://developer.garmin.com/gc-developer-program/personal/personal-api>)
+  serves the key owner's own data. No rate limit is published and responses
+  carry no allowance headers, so miles paces itself: at most one request a
+  second, and none of Strava's reserve bookkeeping. A 429 is waited out once
+  (15 minutes, `miles/garmin_budget.py`); a second with nothing succeeding
+  between ends the pass and is recorded as the request's outcome. A page never
+  waits on one.
+- **Credentials:** `GARMIN_CONNECT_API_KEY`, a personal key created at
+  <https://connect.garmin.com/app/settings/personalApiToken>, is sent only to
+  the token endpoint (`Authorization: ApiKey ...`), which answers with a
+  short-lived bearer token (a JWT) kept in memory and exchanged again an hour
+  before its `exp`, or after a 401. Error texts name the request kind
+  and status, never the key, the token, or the response body. Requests time
+  out after 30 seconds.
+- **Volume:** one list request per sync (100 activities a page), then one FIT
+  download per new run; the FIT file is stored
+  (`data/streams/fit/`) and serves both laps and streams. Rows synced from
+  Strava keep their Strava data and are not fetched again.
+
 ### OpenTopoMap and OpenStreetMap tiles (basemaps, in the browser)
 
 - **Used for:** the base map under route, activity, and terrain maps:

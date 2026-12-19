@@ -13,10 +13,10 @@ from typing import cast
 import click
 from typing_extensions import TypedDict
 
-from . import db, elevation, outbound, plan, strava_budget, strava_client, streams, terrain, terrain_backfill, weather as weather_module
+from . import db, elevation, garmin_client, outbound, plan, source, strava_budget, strava_client, streams, terrain, terrain_backfill, weather as weather_module
 from .classifier import classify_workout
 from .derive import derive_all
-from .errors import StravaAllowanceLowError, StravaNotConfiguredError, describe_error
+from .errors import AllowanceLowError, SourceNotConfiguredError, describe_error
 from .races import run_sport_filter
 
 _logger = logging.getLogger(__name__)
@@ -159,13 +159,13 @@ def _phase_reporter(progress: SyncProgress, prefix: str = "") -> terrain_backfil
 def _fetch_laps(
     conn: sqlite3.Connection,
     ids: list[int],
-    gate: strava_budget.Gate,
+    gate: source.RequestGate,
     report: terrain_backfill.PhaseReporter,
 ) -> int:
-    """Fetch and store laps and the description for each id in order (one
-    request each), stopping when the gate refuses. Each activity is stamped
-    and committed on its own, so an interruption loses nothing. Returns how
-    many were fetched."""
+    """Fetch and store laps and the description for each id in order,
+    stopping when the gate refuses. Each activity is stamped and committed on
+    its own, so an interruption loses nothing. An activity the configured
+    source cannot serve is skipped unstamped. Returns how many were fetched."""
     if not ids:
         return 0
     total = len(ids)
@@ -174,16 +174,15 @@ def _fetch_laps(
     report("laps", 0, total)
     try:
         for activity_id in ids:
-            description, laps = gate.call("detail", lambda: strava_client.get_activity_detail(activity_id))
-            db.set_activity_description(conn, activity_id, description)
+            laps = source.fetch_detail(conn, activity_id, gate)
             if laps is None:
-                laps = gate.call("laps", lambda: strava_client.get_activity_laps(activity_id))
+                continue
             db.store_activity_laps(conn, activity_id, laps)
             lap_total += len(laps)
             fetched += 1
             if fetched % 10 == 0 or fetched == total:
                 report("laps", fetched, total)
-    except StravaAllowanceLowError as e:
+    except AllowanceLowError as e:
         # laps_synced_at stays unset for the rest, so a later run fetches them.
         _logger.warning("lap fetch stopped: %s", e)
     report("laps", fetched, total)
@@ -192,7 +191,7 @@ def _fetch_laps(
 
 
 def _pass_activities(
-    conn: sqlite3.Connection, full: bool, progress: SyncProgress, gate: strava_budget.Gate
+    conn: sqlite3.Connection, full: bool, progress: SyncProgress, gate: source.RequestGate
 ) -> tuple[int, set[int]]:
     """Pass 1: list activities newer than the last sync and store them. Returns
     how many of them were new or changed and the ids that were not in the
@@ -211,15 +210,21 @@ def _pass_activities(
     else:
         _logger.info("Full sync: fetching all activities (may take a few minutes)...")
 
+    from_garmin = source.is_garmin()
+
     def list_activities() -> list[db.ActivityRow]:
         listed: list[db.ActivityRow] = []
         progress.phase("activities", done=0)
+        if from_garmin:
+            summaries = list(garmin_client.list_activities(after))
+            progress.phase("activities", done=len(summaries))
+            return source.resolve_garmin_listing(conn, summaries)
         for i, row in enumerate(strava_client.get_activities(after_ts=after)):
             listed.append(row)
             if (i + 1) % 50 == 0:
                 progress.phase("activities", done=i + 1)
         progress.phase("activities", done=len(listed))
-        return listed
+        return source.drop_garmin_twins(conn, listed)
 
     # A 429 part-way through starts the listing over once the window opens.
     rows = gate.call(strava_budget.LISTING_KIND, list_activities)
@@ -231,6 +236,8 @@ def _pass_activities(
         if row["activity_id"] not in known and row["sport_type"] in terrain.TERRAIN_SPORT_TYPES
     }
     rewritten, changed_ids = db.upsert_activities(conn, rows)
+    if from_garmin:
+        source.link_garmin_rows(conn, rows)
     for activity_id in changed_ids:
         streams.discard_raw_streams(activity_id)
 
@@ -246,7 +253,7 @@ def _derive(conn: sqlite3.Connection, progress: SyncProgress) -> None:
     _logger.info("Derive done. %s", summary)
 
 
-def _pass_details(conn: sqlite3.Connection, new_run_ids: Collection[int], gate: strava_budget.Gate, progress: SyncProgress) -> None:
+def _pass_details(conn: sqlite3.Connection, new_run_ids: Collection[int], gate: source.RequestGate, progress: SyncProgress) -> None:
     """Pass 2: laps for the workouts and races, and the newest runs of any
     type, that have none yet, then streams
     and terrain segments for the runs pass 1 found. Both stop at the Strava
@@ -333,16 +340,17 @@ def _pass_weather(conn: sqlite3.Connection, progress: SyncProgress) -> None:
     again only after NO_DATA_RETRY_DAYS."""
     retry_before = (datetime.now(timezone.utc) - timedelta(days=weather_module.NO_DATA_RETRY_DAYS)).isoformat()
     # Open-Meteo's hourly data is requested in UTC (weather.py's `timezone: UTC`
-    # param), so this needs Strava's real UTC start_date — recovered from
-    # raw_json, since activities.start_date now stores athlete-local wall time.
-    needs_weather = conn.execute("""
+    # param), so this needs the real UTC start — recovered from raw_json
+    # (db.UTC_START_SQL), since activities.start_date stores athlete-local wall time.
+    utc_start = db.UTC_START_SQL.replace("raw_json", "a.raw_json")
+    needs_weather = conn.execute(f"""
         SELECT a.activity_id, a.start_lat, a.start_lng, a.moving_time_s,
-               json_extract(a.raw_json, '$.start_date') AS utc_start_date
+               {utc_start} AS utc_start_date
         FROM activities a
         LEFT JOIN weather w ON w.activity_id = a.activity_id
         WHERE a.start_lat IS NOT NULL AND a.start_lng IS NOT NULL
           AND a.moving_time_s IS NOT NULL
-          AND json_extract(a.raw_json, '$.start_date') IS NOT NULL
+          AND {utc_start} IS NOT NULL
           AND (w.activity_id IS NULL
                OR (w.fetched_at < ? AND (w.hourly_json IS NULL OR (
                        w.temp_c_avg IS NULL AND w.temp_c_max IS NULL AND w.humidity_avg IS NULL
@@ -410,7 +418,7 @@ def remaining_lap_ids(conn: sqlite3.Connection) -> list[int]:
     ]
 
 
-def _pass_history(conn: sqlite3.Connection, limit: int, gate: strava_budget.Gate, progress: SyncProgress) -> None:
+def _pass_history(conn: sqlite3.Connection, limit: int, gate: source.RequestGate, progress: SyncProgress) -> None:
     """Pass 4: the remaining laps, then the remaining streams and terrain
     segments, spending only what is left above the Strava reserve. A failure
     here is recorded under META_HISTORY_ERROR, not raised: the sync's own work
@@ -457,7 +465,7 @@ def _run(
 
     Passes 2 and 4 stop once the day's remaining Strava calls reach `reserve`.
     """
-    gate = strava_budget.Gate(reserve, on_wait=lambda until: progress.phase("waiting", until=until))
+    gate = source.gate(reserve, on_wait=lambda until: progress.phase("waiting", until=until))
 
     # Pass 1 fails the sync when Strava's daily limit is spent: without it
     # nothing newer is seen at all. The optional passes stop quietly instead.
@@ -560,7 +568,7 @@ def sync_on_open(conn: sqlite3.Connection) -> bool:
     last = db.get_last_sync_at(conn)
     if last and datetime.now(timezone.utc) - datetime.fromisoformat(last) <= SYNC_ON_OPEN_MIN_AGE:
         return False
-    left = strava_client.daily_calls_remaining()
+    left = source.daily_calls_remaining()
     return left is None or STRAVA_DAILY_LIMIT - left < SYNC_ON_OPEN_MAX_DAILY_CALLS
 
 
@@ -641,7 +649,7 @@ def main(
     progress.start()
     try:
         new_count = run_sync(conn, full, history, history_limit, reserve, progress)
-    except StravaNotConfiguredError as e:
+    except SourceNotConfiguredError as e:
         raise SystemExit(str(e)) from None
     progress.finish(new_count)
 

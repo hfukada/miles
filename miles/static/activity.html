@@ -20,6 +20,20 @@
     .activity-view .strava-link { font-size: 0.75rem; font-weight: 500; color: var(--accent); text-decoration: none; }
     .activity-view .strava-link:hover { text-decoration: underline; }
     .activity-view .subtitle { font-size: 0.8125rem; color: var(--muted); margin-bottom: 0.75rem; }
+    .activity-view .edit-text-btn { min-height: 0; padding: 0; font-size: 0.75rem; font-weight: 500; }
+    .activity-view .text-edit { display: flex; flex-direction: column; gap: 0.75rem; max-width: 60ch; margin-bottom: 1.25rem; }
+    .activity-view .text-edit[hidden] { display: none; }
+    .activity-view .text-edit label {
+      display: flex; flex-direction: column; gap: 0.25rem;
+      font-size: 0.625rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
+    }
+    .activity-view .text-edit input, .activity-view .text-edit textarea {
+      font: inherit; font-size: 1rem; text-transform: none; letter-spacing: normal; font-weight: 400;
+      padding: 0.5rem; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    }
+    .activity-view .text-edit input { min-height: 2.75rem; }
+    .activity-view .text-edit textarea { resize: vertical; min-height: 6rem; }
+    .activity-view .text-edit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
     .activity-view .description {
       font-size: 0.8125rem;
       color: var(--text-secondary);
@@ -324,6 +338,9 @@
   let elevChart = null;
   let streamsData = null;
   let lastDetail = null;
+  // The title/description being edited, kept across header re-renders
+  // (renderHeader runs again once streams load); null when not editing.
+  let textDraft = null;
   let routeMap = null;
 
   const toggleState = {
@@ -390,11 +407,21 @@
 
     root.innerHTML = `
       <div class="activity-head">
-        <h1>${d.name ?? 'Untitled activity'}</h1>
-        <a class="strava-link" href="${d.strava_url}" target="_blank" rel="noopener">View on Strava ↗</a>
+        <h1>${d.name ? escapeHtml(d.name) : 'Untitled activity'}</h1>
+        <button type="button" class="link-btn edit-text-btn" id="edit-text"${textDraft ? ' hidden' : ''}>Edit</button>
+        <a class="strava-link" href="${d.strava_url}" target="_blank" rel="noopener">View on ${d.strava_url && d.strava_url.includes('garmin.com') ? 'Garmin Connect' : 'Strava'} ↗</a>
       </div>
       <div class="subtitle">${dateStr ?? ''}</div>
-      ${d.description ? `<div class="description">${escapeHtml(d.description)}</div>` : ''}
+      <form class="text-edit" id="text-edit"${textDraft ? '' : ' hidden'}>
+        <label>Title <input id="edit-name" maxlength="200" required autocomplete="off"></label>
+        <label>Description <textarea id="edit-description" maxlength="10000" rows="4"></textarea></label>
+        <div class="text-edit-actions">
+          <button type="submit" class="primary-btn" id="edit-save">Save</button>
+          <button type="button" class="filter-btn" id="edit-cancel">Cancel</button>
+          <span class="classify-status" id="edit-status"></span>
+        </div>
+      </form>
+      ${d.description && !textDraft ? `<div class="description">${escapeHtml(d.description)}</div>` : ''}
       <div id="note-panel"></div>
       <div class="stat-strip">
         ${statTile('Distance', d.distance_mi != null ? `${d.distance_mi.toFixed(2)}` : '—', 'mi')}
@@ -469,6 +496,7 @@
     wireToggles();
     initColumnPicker('table-laps');
     wireClassifyPanel();
+    wireTextEdit();
     paintNote();
     if (d.polyline) renderMap(d.polyline);
   }
@@ -569,6 +597,55 @@
     renderCharts();
     renderLapTable();
     loadTerrainAnalysis();
+  }
+
+  // Title and description: the athlete's own once saved; sync never
+  // overwrites them (/api/activity-edit).
+  function wireTextEdit() {
+    const form = document.getElementById('text-edit');
+    const nameEl = document.getElementById('edit-name');
+    const descEl = document.getElementById('edit-description');
+    if (textDraft) {
+      nameEl.value = textDraft.name;
+      descEl.value = textDraft.description;
+    }
+    const keep = () => { textDraft = { name: nameEl.value, description: descEl.value }; };
+    nameEl.addEventListener('input', keep);
+    descEl.addEventListener('input', keep);
+
+    document.getElementById('edit-text').addEventListener('click', () => {
+      textDraft = { name: lastDetail.name ?? '', description: lastDetail.description ?? '' };
+      reRenderHeader(lastDetail);
+      document.getElementById('edit-name').focus();
+    });
+    document.getElementById('edit-cancel').addEventListener('click', () => {
+      textDraft = null;
+      reRenderHeader(lastDetail);
+    });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const status = document.getElementById('edit-status');
+      const saveButton = document.getElementById('edit-save');
+      saveButton.disabled = true;
+      status.textContent = 'Saving…';
+      try {
+        const res = await fetch(`/api/activity-edit?id=${activityId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: nameEl.value, description: descEl.value }),
+        });
+        const saved = await res.json();
+        if (!res.ok) throw new Error(saved.detail || `Save failed (${res.status})`);
+        textDraft = null;
+        // Re-read the whole detail: a new title can change the workout label.
+        const detailRes = await fetch(`/api/activity-detail?id=${activityId}`);
+        lastDetail = detailRes.ok ? await detailRes.json() : { ...lastDetail, ...saved };
+        reRenderHeader(lastDetail);
+      } catch (e) {
+        status.textContent = e.message;
+        saveButton.disabled = false;
+      }
+    });
   }
 
   function wireClassifyPanel() {

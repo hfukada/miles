@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from helpers import FakeClock, FakeOsrm, memory_db
 
-from miles import db, drive_starts, extracts, http_client, route_search, strava_budget, strava_client, streams, terrain_backfill
+from miles import db, drive_starts, extracts, garmin_client, http_client, route_search, source, strava_budget, strava_client, streams, terrain_backfill
 
 # Resolved before any fixture repoints it: the one database no test may open.
 _REAL_DB = db.DB_PATH.resolve()
@@ -45,6 +45,16 @@ def _fresh_strava_token_state(monkeypatch):
     monkeypatch.setattr(strava_client, "_observation", None)
     monkeypatch.setattr(strava_client, "_tally", None)
     monkeypatch.setattr(strava_client, "_seeded", False)
+
+
+@pytest.fixture(autouse=True)
+def _default_source(monkeypatch):
+    """Every test starts on the default source (Strava), whatever the loaded
+    dotenv file says, with no cached Garmin token and no request pacing."""
+    monkeypatch.delenv(source.SOURCE_ENV, raising=False)
+    monkeypatch.setattr(garmin_client, "_token", None)
+    monkeypatch.setattr(garmin_client, "_token_expires_at", 0.0)
+    monkeypatch.setattr(garmin_client, "MIN_INTERVAL_S", 0.0)
 
 
 @pytest.fixture(autouse=True)

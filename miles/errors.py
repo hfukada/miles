@@ -28,7 +28,17 @@ class StravaUnavailableError(RuntimeError):
     class, never the URL."""
 
 
-class StravaNotConfiguredError(RuntimeError):
+class SourceNotConfiguredError(RuntimeError):
+    """The activity source's credentials are missing from the environment."""
+
+
+class AllowanceLowError(RuntimeError):
+    """A fetch was not attempted because the activity source's allowance is
+    at its reserve, or it is throttling us; the data is "not fetched yet", not
+    missing."""
+
+
+class StravaNotConfiguredError(SourceNotConfiguredError):
     """The Strava application credentials or refresh token are missing from
     the environment. The message names the variables, never their values."""
 
@@ -39,9 +49,35 @@ class StravaNotConfiguredError(RuntimeError):
         )
 
 
-class StravaAllowanceLowError(RuntimeError):
+class StravaAllowanceLowError(AllowanceLowError):
     """A fetch made on a user's behalf was not attempted because Strava's
     allowance is at its reserve; the data is "not fetched yet", not missing."""
+
+
+class GarminNotConfiguredError(SourceNotConfiguredError):
+    """GARMIN_CONNECT_API_KEY is missing. The message names it, never its value."""
+
+    def __init__(self) -> None:
+        super().__init__("Garmin is not configured: set GARMIN_CONNECT_API_KEY (see MILES_ENV_FILE)")
+
+
+class GarminUnavailableError(RuntimeError):
+    """A Garmin request failed before any response arrived. The message names
+    the kind of request and the failure class, never the URL."""
+
+
+class GarminHttpError(RuntimeError):
+    """Garmin answered a request with an error status. The message carries
+    the status and the request kind, never the token or the response body."""
+
+    def __init__(self, kind: str, status: int) -> None:
+        super().__init__(f"Garmin {kind} request answered {status}")
+        self.kind = kind
+        self.status = status
+
+
+class GarminAllowanceLowError(AllowanceLowError):
+    """Garmin is throttling us (429) and waiting will not help this request."""
 
 
 def redact(text: str) -> str:
