@@ -9,8 +9,8 @@ The section graph has two kinds of edge:
 - running: an edge of a chosen stretch (cut into pieces of about PIECE_M so a
   walk can turn anywhere), walked in either direction where one-way tags allow,
   worth the stretch's adjusted quality per mile (survey.density x the section's
-  factor) times the miles run. A piece run again earns repeat_value of that, and
-  a piece run a third time or more repeat_value squared.
+  factor) times the miles run. A piece run again earns repeat_value of that; a
+  walk never runs a piece a third time.
 - connecting: the preference-weighted shortest path between two hubs (the
   start, the stops, and the entry and end nodes of the stretches), worth nothing
   and charged CONNECTOR_CHARGE_PER_WEIGHTED_MI. Paths are computed in the
@@ -20,18 +20,20 @@ The section graph has two kinds of edge:
 
 A bounded beam search walks the graph in layers of BUCKET_M of distance, keeping
 BEAM_WIDTH walks per layer, ranked by score so far plus an optimistic bound on
-what the miles left can earn. Walks ending at the start inside the range, with
-every stop passed inside its window, are collected. The search runs ROUNDS times,
-each time discounting the stretches of the best walk so far, so the walks that come
-back are not all variations of one; an open request also spends rounds on its best
-groups (ANCHORS).
+what the miles left can earn. Walks ending at the start inside the range (less
+SHORT_SLACK_SHARE of the target, so a walk may come back short), with every stop
+passed inside its window, are collected; each is then trimmed of stubs (_trim),
+valued from its segments, and dropped if it scores zero or less. The search runs
+ROUNDS times, each time discounting the stretches of the best walk so far, so the
+walks that come back are not all variations of one; an open request also spends
+rounds on its best groups (ANCHORS).
 
 Every mile on a stored stretch earns that stretch's adjusted quality, whether the
 walk runs it as a piece or crosses it inside a connector; only miles on no
 stretch are charged. Repeats are counted per piece, or per edge off the chosen
 stretches, whichever way the mile was run.
 
-    score = (quality - access_cost) per mile x fit x gain_fit x shape
+    score = (quality - access_cost - retrace_cost) per mile x fit x gain_fit x shape
 
     quality     = sum over the miles run on stretches of density x meters,
                   repeats discounted as above
@@ -41,12 +43,15 @@ stretches, whichever way the mile was run.
                   with no purpose
     access_cost = the weighted miles of connector on no stretch at
                   CONNECTOR_CHARGE_PER_WEIGHTED_MI
+    retrace_cost = what the route's retraced legs (runs of ground it already ran,
+                  in either direction) cost, from _retrace_cost
     shape       = SHAPE_MIN..SHAPE_MAX: how far the route reaches from the start
                   as a share of its length (a route that stays near home folds
                   back on itself), less the share of its length that runs within
                   PROXIMITY_M of a part of itself at least PROXIMITY_APART_M away
                   along the route. Miles run twice are left out of that share:
-                  repeat_value has already charged them.
+                  repeat_value has already charged them, so a spur run out and
+                  back is not seen by it.
 
 A route is ranked per mile because its value otherwise grows with its length,
 and inside the range the longest padded walk would always win. The beam's
@@ -102,11 +107,23 @@ PIECE_M = 250.0
 BEAM_WIDTH = 200
 # Walks are grouped in layers of this much distance; a step always moves to a later layer.
 BUCKET_M = 150.0
-# A walk may finish this share of the target outside the range, and is scored by fit there.
+# A walk may finish this share of the target above the range, or below it, and is
+# scored by fit there. The low side is wider: when the chosen stretches cannot
+# fill the distance, a short walk beats one padded by going back and forth.
 FIT_SLACK_SHARE = 0.05
+SHORT_SLACK_SHARE = 0.25
 FIT_SLOPE = 2.0
 # A stop with a requested mile counts when the walk passes it within this many miles of it.
 STOP_WINDOW_MI = 1.0
+# A route's retraced legs (route_search.retracing) are charged, in miles at the
+# best density of the plan: the first little, so an honest out-and-back stays
+# good; the legs past the first cost LATER_RETRACE_MI times the square of their
+# number, so a second competes and a third rarely does.
+FIRST_RETRACE_MI = 0.1
+LATER_RETRACE_MI = 1.0
+# A finished walk loses any excursion out and straight back over the same
+# ground that goes no further than this.
+STUB_M = 300.0
 # A start is searched this many times, the stretches of the best walk so far
 # worth ROUND_DISCOUNT of their value each time. Finished walks considered per
 # round, distinct ones kept per round, and returned.
@@ -393,14 +410,19 @@ class _Link(NamedTuple):
 
 
 class _State:
-    __slots__ = ("node", "dist_m", "value", "cost", "vert_m", "ran", "twice", "stops", "parent", "action", "bucket", "blocks")
+    __slots__ = (
+        "node", "dist_m", "value", "cost", "vert_m", "ran", "twice", "stops", "parent", "action", "bucket", "blocks",
+        "legs", "repeat_m",
+    )
 
     def __init__(
         self, node: int, dist_m: float, value: float, cost: float, vert_m: float, ran: int, twice: int, stops: int,
-        parent: "_State | None", action: _Run | _Link | None, bucket: int,
+        parent: "_State | None", action: _Run | _Link | None, bucket: int, legs: int = 0, repeat_m: float = 0.0,
     ) -> None:
         self.node, self.dist_m, self.value, self.cost, self.vert_m = node, dist_m, value, cost, vert_m
         self.ran, self.twice, self.stops = ran, twice, stops
+        # The retraced legs so far, and the meters of the repeat the walk is in.
+        self.legs, self.repeat_m = legs, repeat_m
         self.parent, self.action, self.bucket = parent, action, bucket
         # The planned blocks run so far, one bit each.
         self.blocks = (parent.blocks if parent else 0) | (action.blocks if action else 0)
@@ -410,11 +432,12 @@ class _State:
 class Walk:
     """A finished walk, before scoring by the network."""
     start: Start
-    traversal: Traversal
+    segments: list[tuple[int, bool]]
     shape: str
     distance_m: float
     value: float
     cost: float
+    retraced_legs: int
     score: float
     block_m: dict[int, float]
     stops: list[dict]
@@ -464,7 +487,7 @@ class Assembly:
         self.dmin, self.dmax = distance_m_min, distance_m_max
         self.target_m = (distance_m_min + distance_m_max) / 2.0
         self.limit_hi = distance_m_max + FIT_SLACK_SHARE * self.target_m
-        self.limit_lo = distance_m_min - FIT_SLACK_SHARE * self.target_m
+        self.limit_lo = distance_m_min - SHORT_SLACK_SHARE * self.target_m
         self.shapes = set(shapes)
         self.repeat_value = repeat_value
         self.costs = survey.EdgeCosts(prefs, model, plan.overrides, rows)
@@ -494,7 +517,9 @@ class Assembly:
         self._credit_cache: dict[int, tuple[_Entry, ...]] = {}
         self._vertical_m: dict[int, float] = {}
         self._next_bit = 0
-        self._build_runs(replaced)
+        # The edges cut so far, each against its two pieces, as `replaced` is.
+        self._replaced = dict(replaced)
+        self._build_runs()
         self._hub_links: dict[int, list[_Link]] = {}
         self._sink_links: dict[int, list[_Link]] = {}
         self._home_m: Mapping[int, float] = {}
@@ -528,6 +553,7 @@ class Assembly:
             first = GraphEdge(first_key, rest.a, mid, split["before"]["length_m"], rest.allowed, [(first_key, True)])
             self.graph.add_edge(first)
             pieces.append(first)
+            self._replaced[rest.edge_key] = (first_key, second_key, rest.a, rest.b)
             rest = GraphEdge(second_key, mid, rest.b, split["after"]["length_m"], rest.allowed, [(second_key, True)])
             self.graph.add_edge(rest)
         pieces.append(rest)
@@ -547,7 +573,7 @@ class Assembly:
             self._vertical_m[key] = found
         return found
 
-    def _build_runs(self, replaced: Mapping[int, tuple[int, int, int, int]]) -> None:
+    def _build_runs(self) -> None:
         owner: dict[int, int] = {}
         for index, planned in enumerate(self.plan.blocks):
             block = planned.block
@@ -560,7 +586,7 @@ class Assembly:
                 continue
             self.hubs.update(n for n in (*block["entry_nodes"], *block["end_nodes"]) if n in self.graph.nodes)
             for eid in block["edge_ids"]:
-                for key in _leaf_keys(eid, self.graph, replaced):
+                for key in _leaf_keys(eid, self.graph, self._replaced):
                     owner.setdefault(key, index)
         for key, index in owner.items():
             per_m = self.plan.blocks[index].density / MILE_M
@@ -702,12 +728,16 @@ class Assembly:
             return 1.0
         return survey.gain_fit(gain_m * FT_PER_M / (max(distance_m, 1.0) / MILE_M), self.plan.gain_band)
 
-    @staticmethod
-    def _per_mile(value: float, cost: float, distance_m: float) -> float:
-        return (value - cost) / max(distance_m / MILE_M, 1e-9)
+    def _retrace_cost(self, legs: int) -> float:
+        """What a route's retraced legs cost in value, the same wherever a route
+        is scored."""
+        return self._best_per_mile * (FIRST_RETRACE_MI + (legs - 1) ** 2 * LATER_RETRACE_MI) if legs else 0.0
+
+    def _net(self, state: _State) -> float:
+        return state.value - state.cost - self._retrace_cost(state.legs)
 
     def _score(self, state: _State) -> float:
-        return self._per_mile(state.value, state.cost, state.dist_m) * self._fit(state.dist_m) * self._gain_fit(state.vert_m / 2.0, state.dist_m)
+        return self._net(state) / max(state.dist_m / MILE_M, 1e-9) * self._fit(state.dist_m) * self._gain_fit(state.vert_m / 2.0, state.dist_m)
 
     def _shape_fit(self, segments: Sequence[tuple[int, bool]]) -> float:
         """The shape term of a route (see the module docstring)."""
@@ -758,30 +788,34 @@ class Assembly:
             found = self._points[key] = [(p[0], p[1]) for p in network.unpack_edge_points(bytes(row["points_blob"]))]
         return found
 
-    def _earn(self, state: _State, entries: Sequence[_Entry]) -> tuple[float, int, int]:
-        """What running `entries` after `state` earns, and the repeat counts after."""
-        gain, ran, twice = 0.0, state.ran, state.twice
+    def _earn(self, state: _State, entries: Sequence[_Entry]) -> tuple[float, int, int, int, float] | None:
+        """What running `entries` after `state` earns, and the repeat counts,
+        retraced legs and length of the current repeat after; None when it
+        would run a piece of a stretch a third time, which earns nothing."""
+        gain, ran, twice, legs, repeat_m = 0.0, state.ran, state.twice, state.legs, state.repeat_m
         for entry in entries:
             bit = 1 << entry.bit
             if twice & bit:
-                factor = self.repeat_value**2
-            elif ran & bit:
+                return None
+            if ran & bit:
                 factor, twice = self.repeat_value, twice | bit
+                legs += repeat_m < route_search.RETRACED_LEG_MIN_M <= repeat_m + entry.meters
+                repeat_m += entry.meters
             else:
-                factor, ran = 1.0, ran | bit
+                factor, ran, repeat_m = 1.0, ran | bit, 0.0
             gain += entry.value * factor * self._worth.get(entry.block, 1.0)
-        return gain, ran, twice
+        return gain, ran, twice, legs, repeat_m
 
     def _rank(self, state: _State) -> tuple[float, int, float]:
         """Sort key, best first: the score so far plus what the miles left
         could earn at the best density within reach of the node."""
         density = self._near_density.get(state.node, self._best_per_mile)
         bound = max(self.target_m - state.dist_m - self._home_m.get(state.node, 0.0), 0.0) / MILE_M * density
-        return (-(state.value - state.cost + bound), state.node, state.bucket)
+        return (-(self._net(state) + bound), state.node, state.bucket)
 
     def _child(
         self, state: _State, to: int, length_m: float, gain: float, cost: float, action: _Run | _Link,
-        ran: int, twice: int,
+        ran: int, twice: int, legs: int, repeat_m: float,
     ) -> _State | None:
         dist = state.dist_m + length_m
         if dist > self.limit_hi:
@@ -801,7 +835,8 @@ class Assembly:
                 return None
         bucket = max(state.bucket + 1, int(dist // BUCKET_M))
         return _State(
-            to, dist, state.value + gain, state.cost + cost, state.vert_m + action.vert_m, ran, twice, stops, state, action, bucket
+            to, dist, state.value + gain, state.cost + cost, state.vert_m + action.vert_m, ran, twice, stops, state, action,
+            bucket, legs, repeat_m,
         )
 
     def _beam(self, start_node: int, deadline: float) -> list[_State]:
@@ -816,11 +851,11 @@ class Assembly:
             for state in sorted(layer.values(), key=self._rank)[:BEAM_WIDTH]:
                 children: list[_State | None] = []
                 for run in self.runs.get(state.node, ()):
-                    gain, ran, twice = self._earn(state, (run.entry,))
-                    children.append(self._child(state, run.to, run.edge.length_m, gain, 0.0, run, ran, twice))
+                    if (earned := self._earn(state, (run.entry,))) is not None:
+                        children.append(self._child(state, run.to, run.edge.length_m, earned[0], 0.0, run, *earned[1:]))
                 for link in self._links(state.node):
-                    gain, ran, twice = self._earn(state, link.entries)
-                    children.append(self._child(state, link.to, link.length_m, gain, link.cost, link, ran, twice))
+                    if (earned := self._earn(state, link.entries)) is not None:
+                        children.append(self._child(state, link.to, link.length_m, earned[0], link.cost, link, *earned[1:]))
                 for child in children:
                     if child is None:
                         continue
@@ -828,7 +863,7 @@ class Assembly:
                         done.append(child)
                     held = layers.setdefault(child.bucket, {})
                     key = (child.node, child.stops)
-                    if key not in held or child.value - child.cost > held[key].value - held[key].cost:
+                    if key not in held or self._net(child) > self._net(held[key]):
                         held[key] = child
         return done
 
@@ -856,9 +891,10 @@ class Assembly:
                 states = sorted(self._beam(node, share_end), key=lambda s: (-self._score(s), s.dist_m))
                 for state in itertools.islice(_by_variety(states, lambda s: s.blocks), SCANNED_COMPLETIONS):
                     walk = self._walk(state, start)
-                    if not walk.block_m or walk.shape not in self.shapes or not self._includes_required(walk):
+                    thrice = max(Counter(key for key, _ in walk.segments).values(), default=0) > 2
+                    if thrice or walk.score <= 0 or not walk.block_m or walk.shape not in self.shapes or not self._includes_required(walk):
                         continue
-                    cover = route_search._cover(self.rows, route_search._flatten(walk.traversal))
+                    cover = route_search._cover(self.rows, walk.segments)
                     if any(route_search._duplicate(cover, other) for other in covers):
                         continue
                     covers.append(cover)
@@ -878,62 +914,108 @@ class Assembly:
     def _includes_required(self, walk: Walk) -> bool:
         return all(sum(walk.block_m.get(i, 0.0) for i in covers) >= least_m for covers, least_m in self.plan.required)
 
+    def _expand(self, segments: Sequence[tuple[int, bool]]) -> list[tuple[int, bool]]:
+        """`segments` with every edge that was cut into pieces replaced by its
+        pieces, so that ground run as pieces and ground crossed by a connector
+        are told apart by the same keys."""
+        out: list[tuple[int, bool]] = []
+        for key, forward in segments:
+            leaves = _leaf_keys(key, self.graph, self._replaced) or [key]
+            out.extend((leaf, forward) for leaf in (leaves if forward else reversed(leaves)))
+        return out
+
+    def _trim(self, segments: list[tuple[int, bool]], marks: list[int]) -> None:
+        """Cuts each excursion out and straight back over the same ground (at
+        most STUB_M each way) unless it holds a stop or is the whole route.
+        `marks[i]` holds the stops passed after `i` segments."""
+        def reverses(i: int, k: int) -> bool:
+            return segments[i][0] == segments[k][0] and segments[i][1] != segments[k][1]
+
+        j = 1
+        while j < len(segments):
+            if reverses(j - 1, j):
+                pairs = 1
+                while j - pairs > 0 and j + pairs < len(segments) and reverses(j - pairs - 1, j + pairs):
+                    pairs += 1
+                lo, hi = j - pairs, j + pairs
+                if (
+                    sum(self.rows[key]["length_m"] for key, _ in segments[lo:j]) <= STUB_M
+                    and hi - lo < len(segments) and not any(marks[lo + 1:hi])
+                ):
+                    marks[lo:hi + 1] = [marks[lo] | marks[hi]]
+                    del segments[lo:hi]
+                    j = max(lo, 1)
+                    continue
+            j += 1
+
     def _walk(self, state: _State, start: Start) -> Walk:
-        """The walk that ends in `state`, valued without any round discount."""
+        """The walk that ends in `state`, trimmed of its stubs and valued
+        without any round discount."""
         chain: list[_State] = [state]
         while chain[-1].parent is not None:
             chain.append(chain[-1].parent)
         chain.reverse()
-        traversal: Traversal = []
-        block_m: defaultdict[int, float] = defaultdict(float)
-        passes: Counter[int] = Counter()
-        value = full_value = 0.0
+        flat: list[tuple[int, bool]] = []
         for before, s in zip(chain, chain[1:]):
             action = s.action
             if isinstance(action, _Run):
-                traversal.append((action.edge, before.node))
-                entries: Sequence[_Entry] = (action.entry,)
+                flat.extend(route_search._flatten([(action.edge, before.node)]))
             elif action is not None:
-                traversal.extend(action.traversal)
-                entries = action.entries
-            else:
-                continue
-            for entry in entries:
-                block_m[entry.block] += entry.meters
-                value += entry.value * self.repeat_value ** min(passes[entry.bit], 2)
-                full_value += entry.value
-                passes[entry.bit] += 1
-        reached: list[dict] = []
-        for spec in self.stops:
-            visit = next((s for s in chain if s.node == spec.node and spec.lo_m <= s.dist_m <= spec.hi_m), None)
-            reached.append({
-                "label": spec.stop.get("label"), "lat": spec.stop["lat"], "lng": spec.stop["lng"],
-                "wanted_mi": spec.stop.get("at_mi"), "at_mi": None if visit is None else visit.dist_m / MILE_M,
-            })
-        shape_fit = self._shape_fit(route_search._flatten(traversal))
-        score = self._per_mile(value, state.cost, state.dist_m) * self._fit(state.dist_m) * self._gain_fit(state.vert_m / 2.0, state.dist_m) * shape_fit
-        return Walk(start, traversal, _shape(traversal), state.dist_m, value, state.cost, score, block_m, reached, state.vert_m, full_value, shape_fit)
+                flat.extend(route_search._flatten(action.traversal))
+        segments = self._expand(flat)
+        def offsets() -> list[float]:
+            return [0.0, *itertools.accumulate(self.rows[key]["length_m"] for key, _ in segments)]
 
-    def rank_path(self, start: Start, segments: Sequence[tuple[int, bool]], distance_m: float, gain_m: float | None) -> dict:
-        """The terms of a path's score that was not built by this search: the
-        stretch value of the miles it runs, repeats discounted, and the charge
-        on the rest, as `rank` gives a walk."""
+        along = offsets()
+        marks = [0] * len(along)
+        for i, spec in enumerate(self.stops):
+            visit = next((s for s in chain if s.node == spec.node and spec.lo_m <= s.dist_m <= spec.hi_m), None)
+            if visit is not None:
+                at_m = visit.dist_m
+                marks[min(range(len(along)), key=lambda b: abs(along[b] - at_m))] |= 1 << i
+        self._trim(segments, marks)
+        along = offsets()
+        reached = [
+            {
+                "label": spec.stop.get("label"), "lat": spec.stop["lat"], "lng": spec.stop["lng"],
+                "wanted_mi": spec.stop.get("at_mi"),
+                "at_mi": next((along[b] / MILE_M for b, held in enumerate(marks) if held >> i & 1), None),
+            }
+            for i, spec in enumerate(self.stops)
+        ]
+        walk = self._valued(start, segments, _shape(self.rows, segments), reached)
+        walk.score = self.rank(walk, None)["score"]
+        return walk
+
+    def _valued(self, start: Start, segments: Sequence[tuple[int, bool]], shape: str, stops: list[dict]) -> Walk:
+        """A route's terms, however it was built: the stretch value of the miles
+        it runs, a third pass of any mile earning nothing, the charge on the
+        miles on no stretch, and its retraced legs."""
         passes: Counter[int] = Counter()
         block_m: defaultdict[int, float] = defaultdict(float)
-        value = full_value = weighted = vert_m = 0.0
+        value = full_value = weighted = vert_m = distance_m = 0.0
         for key, _ in segments:
+            distance_m += self.rows[key]["length_m"]
             vert_m += self._vertical(key)
             entries = self._entries_of(key)
             if not entries:
                 weighted += self.costs[key][0]
             for entry in entries:
                 block_m[entry.block] += entry.meters
-                value += entry.value * self.repeat_value ** min(passes[entry.bit], 2)
+                value += entry.value * (1.0, self.repeat_value, 0.0)[min(passes[entry.bit], 2)]
                 full_value += entry.value
                 passes[entry.bit] += 1
         cost = CONNECTOR_CHARGE_PER_WEIGHTED_MI * weighted / MILE_M
-        walk = Walk(start, [], "", distance_m, value, cost, 0.0, block_m, [], vert_m, full_value, self._shape_fit(segments))
-        return self.rank(walk, gain_m)
+        legs = route_search.retracing(self.rows, segments)[0]
+        return Walk(
+            start, list(segments), shape, distance_m, value, cost, legs, 0.0, block_m, stops, vert_m, full_value,
+            self._shape_fit(segments),
+        )
+
+    def rank_path(self, start: Start, segments: Sequence[tuple[int, bool]], gain_m: float | None) -> dict:
+        """The terms of a path's score that was not built by this search, as
+        `rank` gives a walk."""
+        return self.rank(self._valued(start, segments, "", []), gain_m)
 
     def rank(self, walk: Walk, gain_m: float | None) -> dict:
         """The terms of a walk's score and the sections it runs, the climb
@@ -952,12 +1034,13 @@ class Assembly:
             if m >= MIN_INCLUDE_M
         ]
         miles = max(walk.distance_m / MILE_M, 1e-9)
-        value_per_mile, cost_per_mile = walk.value / miles, walk.cost / miles
+        value_per_mile, cost_per_mile, retrace_cost_per_mile = walk.value / miles, walk.cost / miles, self._retrace_cost(walk.retraced_legs) / miles
         return {
-            "score": (value_per_mile - cost_per_mile) * fit * gain_fit * walk.shape_fit,
+            "score": (value_per_mile - cost_per_mile - retrace_cost_per_mile) * fit * gain_fit * walk.shape_fit,
             "quality_mi": walk.value,
             "value_per_mile": value_per_mile,
             "connector_cost_per_mile": cost_per_mile,
+            "retrace_cost_per_mile": retrace_cost_per_mile,
             "repeats_effect": walk.value / walk.full_value if walk.full_value > 0 else 1.0,
             "distance_fit": fit,
             "gain_fit": gain_fit,
@@ -978,23 +1061,23 @@ def _by_variety(walks: Sequence[_T], key: Callable[[_T], Hashable]) -> Iterator[
     return (w for tier in itertools.zip_longest(*groups.values()) for w in tier if w is not None)
 
 
-def _shape(traversal: Traversal) -> str:
+def _shape(rows: Mapping[int, dict], segments: Sequence[tuple[int, bool]]) -> str:
     """What a finished walk looks like: an out-and-back when it repeats
     OUT_AND_BACK_REUSE_SHARE of its length, a lollipop when its end retraces its
     start for MIN_STEM_M or more, otherwise a loop."""
-    keys = [edge.edge_key for edge, _ in traversal]
+    keys = [key for key, _ in segments]
     seen: set[int] = set()
     repeated = total = 0.0
-    for key, (edge, _) in zip(keys, traversal):
-        total += edge.length_m
+    for key in keys:
+        total += rows[key]["length_m"]
         if key in seen:
-            repeated += edge.length_m
+            repeated += rows[key]["length_m"]
         seen.add(key)
     if total > 0 and repeated / total >= OUT_AND_BACK_REUSE_SHARE:
         return "out_and_back"
     stem = 0.0
     i, j = 0, len(keys) - 1
     while i < j and keys[i] == keys[j]:
-        stem += traversal[i][0].length_m
+        stem += rows[keys[i]]["length_m"]
         i, j = i + 1, j - 1
     return "lollipop" if stem >= MIN_STEM_M else "loop"

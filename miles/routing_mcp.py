@@ -62,6 +62,7 @@ def _candidate_summary(candidate: route_search.RouteCandidateOut) -> dict:
             "score": _round(ranking["score"]),
             "value_per_mile": _round(ranking["value_per_mile"]),
             "connector_cost_per_mile": _round(ranking["connector_cost_per_mile"]),
+            "retrace_cost_per_mile": _round(ranking["retrace_cost_per_mile"]),
             "repeats_effect": _round(ranking["repeats_effect"], 2),
             "distance_fit": _round(ranking["distance_fit"], 2),
             "gain_fit": _round(ranking["gain_fit"], 2),
@@ -75,6 +76,8 @@ def _candidate_summary(candidate: route_search.RouteCandidateOut) -> dict:
         ],
         "start": _start_view(candidate["start"]),
         "distance_mi": candidate["distance_m"] / MILE_M,
+        "retraced_legs": candidate["retraced_legs"],
+        "retraced_mi": _round(candidate["retraced_mi"]),
         "trail_mi": score["trail_distance_m"] / MILE_M,
         "singletrack_mi": score.get("singletrack_distance_m", 0.0) / MILE_M,
         "dirt_road_or_track_mi": score.get("track_distance_m", 0.0) / MILE_M,
@@ -360,20 +363,30 @@ def register_routing_tools(mcp: FastMCP) -> None:
 
         Candidates rank by quality per mile, not total, so inside the
         distance range a longer route does not win by length alone:
-        ranking.score = (value_per_mile - connector_cost_per_mile) x
-        distance_fit x gain_fit x shape. value_per_mile is the adjusted survey
+        ranking.score = (value_per_mile - connector_cost_per_mile -
+        retrace_cost_per_mile) x distance_fit x gain_fit x shape. value_per_mile is the adjusted survey
         quality of the miles run on sections, per mile of route (section_quality_miles
         is the total); connector_cost_per_mile the weighted cost of the miles
-        on no section, per mile; distance_fit is 1 inside the distance range
+        on no section, per mile; retrace_cost_per_mile the charge
+        for retraced legs (small for the first, steeper with each one after);
+        distance_fit is 1 inside the distance range
         and falls outside it; gain_fit is 1 inside the purpose's climb band
         (below) and falls outside it; shape (0.6 to 1.15) rewards a route that
         reaches out from the start and penalizes one that runs close beside
-        itself (a figure eight, a wiggle, a filler spur). A stretch run again
-        earns repeat_value (default 0.5, 0 to 1) of its quality the second time
-        and its square after that, shown as repeats_effect (the share of the
-        quality left after repeats, already in value_per_mile): 0 when the
-        athlete wants no repeats, 0.8 to 1 when they do not mind retracing a
-        favorite stretch. The returned candidates are meant to differ: one
+        itself (a figure eight, a wiggle). A stretch run again earns
+        repeat_value (default 0.8, 0 to 1) of its quality the second time and
+        nothing after that, shown as repeats_effect (the share of the quality
+        left after repeats, already in value_per_mile). It is how much the
+        athlete minds running the same ground back, as an out-and-back does,
+        not permission to go back and forth: 0 when they want no repeats, 0.5
+        when they would rather have a loop, 1 when retracing a favorite
+        stretch is as good as new ground. Each candidate
+        reports retraced_legs (runs of ground it already ran, 100 m or more:
+        an out-and-back has one, a lollipop one, a loop none) and retraced_mi
+        (the miles in them).
+        A route that cannot reach the distance on the stretches chosen comes
+        back short, with the distance in missed_constraints, rather than
+        padded. The returned candidates are meant to differ: one
         running over the same ground as a higher-ranked one for more than 60%
         of its length is not returned, so fewer than n can come back.
         surface_preference ("singletrack", "track", "paved", "any") and

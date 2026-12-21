@@ -86,7 +86,7 @@ SIMILAR_SHARE = 0.6
 FOOTPRINT_CELL_M = 30.0
 # A stretch run again earns this share of its value; the request may set it
 # from 0 to 1.
-DEFAULT_REPEAT_VALUE = 0.5
+DEFAULT_REPEAT_VALUE = 0.8
 
 
 class Start(TypedDict):
@@ -153,6 +153,9 @@ class RouteCandidateOut(TypedDict):
     built_from: NotRequired[str]
     sections_used: NotRequired[list[dict]]  # section_id, block_id, name, length_m
     ranking: NotRequired[dict]  # the terms of the candidate's score
+    # Runs of ground it already ran (see `retracing`), and the miles in them.
+    retraced_legs: int
+    retraced_mi: float
     stops: NotRequired[list[dict]]  # each requested stop with the mile it was passed at
 
 
@@ -659,6 +662,29 @@ def _flatten(traversal: Traversal) -> list[tuple[int, bool]]:
     return segments
 
 
+# A retraced leg is a run of ground the route already ran at least this long.
+RETRACED_LEG_MIN_M = 100.0
+
+
+def retracing(edge_rows: Mapping[int, dict], segments: Sequence[tuple[int, bool]]) -> tuple[int, float]:
+    """The retraced legs of a route and the meters it runs on segments it ran
+    before. A leg is a maximal run of such segments, in either direction, of
+    RETRACED_LEG_MIN_M or more: an out-and-back has one, a lollipop one (its
+    stem), a loop none. The search counts legs the same way."""
+    seen: set[int] = set()
+    legs, retraced_m, run_m = 0, 0.0, 0.0
+    for key, _ in segments:
+        if key in seen:
+            length = edge_rows[key]["length_m"]
+            retraced_m += length
+            legs += run_m < RETRACED_LEG_MIN_M <= run_m + length
+            run_m += length
+        else:
+            run_m = 0.0
+        seen.add(key)
+    return legs, retraced_m
+
+
 def _geometry(edge_rows: Mapping[int, dict], segments: Sequence[tuple[int, bool]]) -> list[tuple[float, float, float | None]]:
     points: list[tuple[float, float, float | None]] = []
     for edge_id, forward in segments:
@@ -1081,7 +1107,7 @@ def find_routes(
             for walk in assembly.walks(sections_end):
                 if len(distinct) >= pool_target:
                     break
-                segments = _flatten(walk.traversal)
+                segments = walk.segments
                 evaluated = _evaluate(conn, area_id, request, segments, prefs, runnability, edge_rows, plan.gain_band) if segments else None
                 if evaluated is None:
                     continue
@@ -1141,7 +1167,7 @@ def find_routes(
                 if evaluated is None:
                     continue
                 score, misses = evaluated
-                ranking = assembly.rank_path(start_info, segments, score["distance_m"], score["gain_m"] if score["has_elevation"] else None)
+                ranking = assembly.rank_path(start_info, segments, score["gain_m"] if score["has_elevation"] else None)
                 candidate = _Candidate(gen_shape, start_info, segments, score, misses, ranking=ranking)
                 # The same set of edges walked in either direction is one route.
                 identity = _identity(edge_rows, segments)
@@ -1194,6 +1220,7 @@ def _persist_selected(
 def _persist_candidate(
     conn: sqlite3.Connection, area_id: int, edge_rows: Mapping[int, dict], candidate: _Candidate
 ) -> RouteCandidateOut:
+    retraced_legs, retraced_m = retracing(edge_rows, candidate.segments)
     out: RouteCandidateOut = {
         "candidate_id": "",
         "area_id": area_id,
@@ -1206,6 +1233,8 @@ def _persist_candidate(
         "ways": _ways(edge_rows, candidate.segments),
         "built_from": candidate.built_from,
         "sections_used": cast(list[dict], (candidate.ranking or {}).get("sections_used", [])),
+        "retraced_legs": retraced_legs,
+        "retraced_mi": retraced_m / MILE_M,
     }
     if candidate.stops:
         out["stops"] = candidate.stops

@@ -209,8 +209,8 @@ out-and-back when its stretch is better.
   a hilly route gets whatever hill the best walks happen to touch. A climb band's
   top steers the other way: a stretch climbing over it is valued less, to a quarter.
 - **Repeats replace the loop bonus.** A piece run a second time earns `repeat_value`
-  (default 0.5, a request may set 0 to 1) of its value and a third time or more its
-  square, so oscillating on one stretch cannot fill a distance for free.
+  (default 0.8, a request may set 0 to 1) of its value. `repeat_value` is how much the
+  athlete minds running the same ground back, not permission to go back and forth.
 - **Stops.** `stops: [{lat, lng, label?, at_mi?}]` snap to the network like a start.
   A stop is passed when the walk is at its node, inside a mile either side of `at_mi`
   if given. Each candidate reports the mile it was passed at. A request with stops
@@ -219,12 +219,12 @@ out-and-back when its stretch is better.
   ways, and per route preferences and terrain model (their edge costs), bounded to
   3 areas and 1000 trees each. Trees from the start and the stops depend on the
   request's own splice of those points into the graph and are computed per request.
-- **Ranking, per mile:** `score = (quality - access_cost) / miles x fit x gain_fit x shape`,
+- **Ranking, per mile:** `score = (quality - access_cost - retrace_cost) / miles x fit x gain_fit x shape`,
   with `quality` the miles run on stretches weighted as above, `fit` 1 inside the range and falling by
   twice the miss as a share of the target outside it. A candidate reports
   `built_from`, `sections_used` (section, stretch and meters, a meter run twice counted
   twice, those with 400 m or more) and these terms (`value_per_mile`,
-  `connector_cost_per_mile`, `repeats_effect`, `distance_fit`, `gain_fit`, `shape`, `score`).
+  `connector_cost_per_mile`, `retrace_cost_per_mile`, `repeats_effect`, `distance_fit`, `gain_fit`, `shape`, `score`).
   Total quality grew with length, so inside the range the longest walk always won and
   the search padded to the maximum; per mile it must be better, not longer. The beam's
   bound on partial walks stays in total value (what the miles left can still earn);
@@ -235,8 +235,8 @@ out-and-back when its stretch is better.
   that range, times one minus the share of its length that runs within 50 m of a part of
   itself at least 400 m away along the route (the route is closed at the start, so the
   distance is taken either way round). Miles run twice are left out of that share, since
-  `repeat_value` has charged them. It separates a figure eight, a wiggle or a filler spur
-  from an open loop; reach was chosen over enclosed area because a loop's area is
+  `repeat_value` has charged them. It separates a figure eight or a wiggle from an open
+  loop; it cannot see a spur run out and back, whose ground counts as repeated; reach was chosen over enclosed area because a loop's area is
   sensitive to a single detour while its reach is not.
 - **The returned candidates differ.** One with more than `SIMILAR_SHARE` (60%) of the
   shorter route's ground within about 30 m of a higher-ranked returned one (a grid-cell
@@ -284,6 +284,33 @@ out-and-back when its stretch is better.
 - **A candidate scoring under a quarter of the best** in the pool is offered only
   after everything above it (`DIVERSITY_FLOOR`): the diversity penalty otherwise
   lifted a route that its purpose had scored out, because it shared nothing.
+
+### Retraced legs as built
+
+Turning was free, spurs earned full value, a third pass still earned something and a
+walk had to finish within 5% of the range, so walks padded by going back and forth.
+
+- **Retraced legs are charged.** A leg is a maximal run of ground the walk already ran,
+  in either direction, counted once it is `RETRACED_LEG_MIN_M` long. An out-and-back has
+  one, a lollipop one (its stem), a loop none. Charging reversals instead was dodged
+  with small loops at the end of an arm, so the search drew stars. The first leg costs
+  `FIRST_RETRACE_MI` and the legs past it `LATER_RETRACE_MI` times the square of their
+  number, in miles at the plan's best density; one rule (`_retrace_cost`) serves the
+  beam, the finished walk and `rank_path`, and the term is `retrace_cost_per_mile`. A
+  flat charge per later leg either let three-leg stars through or priced out the
+  two-leg T along a path through the start; squared, the T competes and a third leg
+  rarely pays. With turning charged here, `repeat_value` defaults to 0.8: a retraced
+  mile is nearly as good as a new one, so a loop wins when it is about as good and an
+  out-and-back over better ground beats it.
+- **A third pass is never taken.** The beam refuses to run a piece of a stretch a third
+  time; ground on no stretch is charged as before.
+- **A finished walk is trimmed.** An excursion out and straight back over the same
+  ground, at most `STUB_M` each way, is cut unless it holds a stop or is the whole
+  route. The walk is then valued from its segments, the same accounting as a path the search did not build.
+- **A walk may finish short.** The low side of the range has its own slack
+  (`SHORT_SLACK_SHARE`, 25% of the target; the high side keeps 5%) and the distance fit
+  decides. A walk scoring zero or less is dropped, so a stretch too short for the
+  request comes back short with a distance miss, not padded.
 
 ### Background searches as built
 

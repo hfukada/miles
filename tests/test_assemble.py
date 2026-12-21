@@ -204,7 +204,8 @@ def ring_loop_scores(conn: sqlite3.Connection, **extra) -> dict[str, float]:
     result = route_search.find_routes(conn, request(pt(0, 600), 1500, 1700, **extra))
     best: dict[str, float] = {}
     for c in result["candidates"]:
-        best[c["shape"]] = max(best.get(c["shape"], -1e9), c["ranking"]["score"] / c["ranking"]["shape"])
+        ranking = c["ranking"]
+        best[c["shape"]] = max(best.get(c["shape"], -1e9), ranking["score"] / ranking["shape"] + ranking["retrace_cost_per_mile"])
     return best
 
 
@@ -216,13 +217,42 @@ def test_repeat_value_sets_how_much_of_its_value_a_retraced_stretch_keeps(conn: 
 
     default = route_search.find_routes(conn, request(pt(0, 600), 1500, 1700))
     none = ring_loop_scores(conn, repeat_value=0.0)
-    half = ring_loop_scores(conn)
+    half = ring_loop_scores(conn, repeat_value=0.5)
 
     assert default["candidates"][0]["shape"] == "loop"
     assert none["out_and_back"] == pytest.approx(0.5 * none["loop"], rel=0.02)  # the way back earns nothing
     assert half["out_and_back"] == pytest.approx(0.75 * half["loop"], rel=0.02)
     with pytest.raises(ValueError, match="repeat_value"):
         route_search.find_routes(conn, request(START, 1500, 1700, repeat_value=1.5))
+
+
+def test_the_top_route_along_a_path_with_short_spurs_does_not_enter_them(conn: sqlite3.Connection):
+    m = Map()
+    m.line([(0, 0), (0, 300)], "residential", name="Access Street", maxspeed="25 mph")
+    m.line([(0, 300), (0, 4300)], "path", name="Long Trail")
+    for at in (900, 1600, 2300):
+        m.line([(0, at), (150, at)], "path", name="Long Trail")
+    m.build(conn)
+
+    result = route_search.find_routes(conn, request(START, 2800, 3200))
+
+    top = result["candidates"][0]
+    assert top["retraced_legs"] <= 1 and max(p[0] for p in top["geometry"]) == pytest.approx(ORIGIN_LAT, abs=1e-6)
+
+
+def test_a_stretch_too_short_for_the_distance_gives_a_short_route_not_one_padded_by_going_back_and_forth(conn: sqlite3.Connection):
+    m = Map()
+    m.line([(0, 0), (0, 300)], "residential", name="Access Street", maxspeed="25 mph")
+    m.line([(0, 300), (0, 1300)], "path", name="Short Trail")
+    m.build(conn)
+
+    result = route_search.find_routes(conn, request(START, 3000, 3400, sections=[group_ids(conn)["Short Trail"]]))
+
+    (candidate,) = result["candidates"]
+    assert candidate["distance_m"] == pytest.approx(2600, rel=0.02)  # out and back, each piece run twice
+    assert [miss["constraint"] for miss in candidate["missed_constraints"]] == ["distance_range"]
+    assert candidate["retraced_legs"] == 1
+    assert candidate["retraced_mi"] * MILE == pytest.approx(candidate["distance_m"] / 2, rel=0.02)
 
 
 def test_a_better_out_and_back_still_beats_a_lesser_loop(conn: sqlite3.Connection):
@@ -410,7 +440,8 @@ def test_a_candidate_reports_the_terms_of_its_score_and_the_sections_it_ran(conn
     assert ranking["value_per_mile"] == pytest.approx(ranking["quality_mi"] / miles)
     assert ranking["repeats_effect"] == pytest.approx(1.0)  # a loop of three stretches repeats none
     assert ranking["score"] == pytest.approx(
-        (ranking["value_per_mile"] - ranking["connector_cost_per_mile"]) * ranking["distance_fit"] * ranking["shape"]
+        (ranking["value_per_mile"] - ranking["connector_cost_per_mile"] - ranking["retrace_cost_per_mile"])
+        * ranking["distance_fit"] * ranking["shape"]
     )
     assert sum(u["length_m"] for u in chained["sections_used"]) == pytest.approx(chained["distance_m"], rel=0.02)
 
@@ -513,8 +544,8 @@ def test_the_miles_a_route_runs_on_sections_it_was_not_built_around_earn_their_v
 
     top = result["candidates"][0]
     assert top["shape"] == "loop" and "River Path" in used(top)
-    out_and_back = next(c for c in result["candidates"] if c["shape"] == "out_and_back")
-    assert top["ranking"]["score"] > out_and_back["ranking"]["score"]
+    without_river = next(c for c in result["candidates"] if "River Path" not in used(c))
+    assert top["ranking"]["score"] > without_river["ranking"]["score"]
 
 
 def test_a_candidate_that_runs_none_of_a_named_section_is_excluded(conn: sqlite3.Connection):

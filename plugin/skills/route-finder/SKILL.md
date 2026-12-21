@@ -31,7 +31,7 @@ line so they can correct it:
 |---|---|
 | "13 miles", "about 2 hours" | `distance_mi_min`/`max` (±10% by default, so "a 10 miler" is 9–11; narrower only when they say exact, as in "exactly 10" or "10 on the nose"; convert time via recent easy pace) |
 | "loop" / "out and back" / "don't care" | `shape` |
-| "don't mind repeating", "happy to retrace the good part" | `repeat_value` 0.8–1; "no repeats", "no out-and-back" → 0; omit for the default 0.5 |
+| "don't mind repeating", "happy to retrace the good part" | `repeat_value` 1; "I'd rather have a loop" → 0.5; "no repeats", "no out-and-back" → 0; omit for the default 0.8 |
 | "refill at home around mile 8", "pass the lot halfway", "bottles at the car" | `stops=[{"lat", "lng", "label", "at_mi"}]`: the point, a label, and roughly how far along it should come (omit `at_mi` for "anywhere") |
 | "somewhere I haven't run" | `unfamiliar_only=true` |
 | "real trails", "paved is fine" | `surface_preference` (`singletrack`, `track`, `paved`) |
@@ -171,11 +171,19 @@ comes from `get_route_candidate`'s `ways` too.
    `sections_used` for each. A candidate's `ranking` explains its order: section quality
    (every mile run on any section, weighted by its survey quality) times how well the
    distance fits and, with a purpose, how well its climb per mile fits (`gain_fit`), less
-   the cost of the miles on no section. `repeat_value` is what running a
-   stretch again is worth, as a share of its first run: the default 0.5 lets a loop win
-   when it is about as good and keeps an out-and-back over a much better stretch ahead of
-   a loop padded with weak connectors; "no repeats" is 0, and "I don't mind repeating"
-   is 0.8–1. A candidate's `stops` reports the mile each stop actually came at; a stop is
+   the cost of the miles on no section and of its retraced legs. `repeat_value` is how
+   much the athlete minds running the same ground back, as an out-and-back does, and not
+   permission to go back and forth: it is what a stretch run a second time is worth, as a
+   share of its first run, and a third pass is worth nothing. The default 0.8 lets a loop
+   win when it is about as good and keeps an out-and-back over a better stretch ahead
+   of a loop padded with weak connectors; "no repeats" is 0, a stated preference for
+   loops 0.5, and "I don't mind repeating" 1. Each candidate reports `retraced_legs` (runs of ground it already
+   ran, 100 m or more) and `retraced_mi`. An out-and-back has one leg, a lollipop one and a
+   loop none; don't present a candidate with more than two legs unless the athlete asked to
+   repeat a stretch. When a route comes back short of the distance (a `distance_range`
+   miss) because the stretches chosen cannot fill it, say so and suggest making up the
+   distance at either end, or adding a stretch, rather than looking for a longer route
+   that doubles back. A candidate's `stops` reports the mile each stop actually came at; a stop is
    never ignored, so when no route can pass one, nothing comes back. For a drive budget, candidates
    carry their trailhead and drive minutes; `find_trailheads` lists the starts on
    their own when the athlete wants to choose one first. The drive budget is at most
