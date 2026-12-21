@@ -1,7 +1,8 @@
-import json
+import time
 
 import pytest
 
+from helpers import call_tool
 from miles import db, mcp_server
 
 
@@ -25,7 +26,7 @@ def _activity_count() -> int:
 
 def test_a_select_returns_rows():
     _seed()
-    assert json.loads(mcp_server.run_sql("SELECT name FROM activities")) == [{"name": "Run"}]
+    assert call_tool(mcp_server.mcp, "run_sql", {"query": "SELECT name FROM activities"}) == [{"name": "Run"}]
 
 
 @pytest.mark.parametrize(
@@ -45,7 +46,16 @@ def test_a_select_returns_rows():
 )
 def test_a_query_that_writes_is_refused_and_changes_nothing(query: str):
     _seed()
-    result = json.loads(mcp_server.run_sql(query))
+    result = call_tool(mcp_server.mcp, "run_sql", {"query": query})
     assert "error" in result
     assert _activity_count() == 1
-    assert json.loads(mcp_server.run_sql("SELECT name FROM activities")) == [{"name": "Run"}]
+    assert call_tool(mcp_server.mcp, "run_sql", {"query": "SELECT name FROM activities"}) == [{"name": "Run"}]
+
+
+def test_a_query_past_the_time_limit_is_stopped_with_advice(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(mcp_server, "RUN_SQL_TIME_LIMIT_S", 0.2)
+    query = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000000000) SELECT MAX(i) FROM n"
+    started = time.monotonic()
+    result = call_tool(mcp_server.mcp, "run_sql", {"query": query})
+    assert time.monotonic() - started < 5
+    assert "limit" in result["error"] and "Narrow" in result["error"]

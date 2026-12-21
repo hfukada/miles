@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import requests
 from fastapi.testclient import TestClient
-from helpers import FakeStravaSession, insert_activity
+from helpers import FakeStravaSession, call_tool, insert_activity
 
 from miles import api, db, mcp_server, strava_budget, strava_client, sync
 from miles.sync import SyncProgress
@@ -95,7 +95,7 @@ def test_a_failing_strava_request_leaks_no_credential(
         sync_status,
         history_error,
         client.get("/api/health", params={"verbose": 1}).json(),
-        mcp_server.run_sql("SELECT key, value FROM meta"),
+        call_tool(mcp_server.mcp, "run_sql", {"query": "SELECT key, value FROM meta"}),
     ]
     surfaces = [str(r) for r in responses] + [_every_stored_value(database), caplog.text, capsys.readouterr().out]
     for surface in surfaces:

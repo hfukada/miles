@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import time
 from datetime import date, datetime, timedelta
 from typing import Literal, Sequence, cast
 
@@ -2872,10 +2873,16 @@ def get_plan_goals(plan_id: int | None = None) -> str:
         return json.dumps({"error": describe_error(e, None)})
 
 
+RUN_SQL_TIME_LIMIT_S = 30.0
+_PROGRESS_STEP_OPS = 10_000  # SQLite VM instructions between deadline checks
+
+
 @mcp.tool()
+@threaded
 def run_sql(query: str) -> str:
     """
-    Run a read-only SQL SELECT against the database.
+    Run a read-only SQL SELECT against the database; a query still running
+    after 30 seconds is stopped.
     Use this for ad-hoc questions the other tools don't cover.
 
     Table: activities
@@ -3031,11 +3038,18 @@ def run_sql(query: str) -> str:
     _conn().close()  # schema and derived values are brought current before reading
     # The prefix test above cannot see a write nested in a WITH statement, so
     # the query runs on a connection that refuses every write.
+    deadline = time.monotonic() + RUN_SQL_TIME_LIMIT_S
     try:
         with db.connection() as conn:
             conn.execute("PRAGMA query_only = ON")
+            conn.set_progress_handler(lambda: time.monotonic() > deadline, _PROGRESS_STEP_OPS)
             rows = conn.execute(query).fetchall()
             return json.dumps([dict(r) for r in rows])
+    except sqlite3.OperationalError as e:
+        if time.monotonic() > deadline:
+            return json.dumps({"error": f"Query ran past the {RUN_SQL_TIME_LIMIT_S:g} s limit and was stopped. "
+                               "Narrow it: filter earlier and avoid joins that cannot use an index."})
+        return json.dumps({"error": str(e)})
     except Exception as e:
         return json.dumps({"error": str(e)})
 
